@@ -195,7 +195,24 @@ const WALLPAPER_CSS = `
    layers. With a pack wallpaper active it reads as a stray blue texture,
    so it yields to the wallpaper. */
 :root[data-hermes-wallpaper=true] div.mix-blend-difference:has(>img[src*="filler-bg0"]){display:none}
+/* Hermes Desktop's redesigned shell (2026.9.x) paints an opaque theme-background
+   sheet over every stage and page body: --portal-surface-stage-veil at 92% and
+   its -conversation twin at 96% for any skin that is not the built-in Portal
+   palette. Left alone it buries the pack wallpaper. A pack's visibility field drives
+   both from one lever, and the conversation stage stays 4pp denser so it keeps
+   the app's own 92->96 gap. The extra [data-hermes-theme] is deliberate: it lifts
+   this rule to (0,4,0) so it beats the app's (0,3,0) custom-skin veil rule on
+   specificity alone, rather than depending on which stylesheet landed last. */
+:root[data-hermes-wallpaper=true][data-shell='portal'][data-hermes-theme]{
+  --portal-surface-stage-veil:color-mix(in srgb,var(--theme-background-seed) var(--dt-wallpaper-veil,92%),transparent);
+  --portal-surface-stage-veil-conversation:color-mix(in srgb,var(--theme-background-seed) var(--dt-wallpaper-veil-conv,96%),transparent);
+}
 `;
+
+/** Pack `wallpaper.visibility` default. Packs authored before the redesign were
+ *  drawn against a 20%-tinted sheet over their artwork, so 0.8 reproduces the
+ *  look they were designed for instead of the redesign's 92/96% burial. */
+const DEFAULT_WALLPAPER_VISIBILITY = 0.8;
 
 /** Pack surface keys → the CSS variables the app chrome consumes. */
 const SURFACE_VAR_MAP = [
@@ -212,10 +229,17 @@ const WALLPAPER_VAR_NAMES = [
   '--dt-wallpaper-image', '--dt-wallpaper-position', '--dt-wallpaper-size',
   '--dt-wallpaper-opacity', '--dt-wallpaper-overlay', '--dt-wallpaper-filter',
   '--dt-wallpaper-scale', '--dt-wallpaper-front-filter',
+  // Portal-redesign overlay control (see PORTAL veil block in WALLPAPER_CSS).
+  '--dt-wallpaper-veil', '--dt-wallpaper-veil-conv',
 ];
 
 let wallpaperObserver = null;
 let wallpaperSyncTimer = null;
+/** Live "Background visibility" preview from the editor: {themeName, value} or
+ *  null. Held at module scope because the wallpaper sync re-runs on every inline
+ *  style mutation — including our own writes — so a preview written straight into
+ *  setWallpaperVars would be reverted by that re-sync within a frame. */
+let visibilityPreview = null;
 
 function injectWallpaperCss() {
   if (typeof document === 'undefined') return;
@@ -254,11 +278,41 @@ function setWallpaperVars(wallpaper) {
   rootStyle.setProperty('--dt-wallpaper-filter', wallpaper.filter ?? 'none');
   rootStyle.setProperty('--dt-wallpaper-scale', String(wallpaper.scale ?? 1));
   rootStyle.setProperty('--dt-wallpaper-front-filter', wallpaper.frontFilter ?? 'none');
+  // How much of the wallpaper the pack wants seen (0..1). The redesigned shell's
+  // overlay takes the complement, so one slider is the whole control. A pack with
+  // no visibility field predates the redesign: default to the look it was drawn for.
+  const visibility = clamp(
+    typeof wallpaper.visibility === 'number' ? wallpaper.visibility : DEFAULT_WALLPAPER_VISIBILITY,
+    0,
+    1,
+  );
+  const veil = Math.round((1 - visibility) * 100);
+  rootStyle.setProperty('--dt-wallpaper-veil', `${veil}%`);
+  rootStyle.setProperty('--dt-wallpaper-veil-conv', `${Math.min(100, veil + 4)}%`);
+  // The window's ground. A pack that supplies backgroundSurface already tints
+  // --dt-background / --ui-bg-chrome, and the redesign's shell wrapper paints
+  // that colour over everything — so the wallpaper only shows through when it
+  // carries alpha. A pack with NO backgroundSurface would otherwise sit on a
+  // fully opaque ground (the wallpaper invisible, not merely dimmed), so derive
+  // the same scrim the visibility lever implies: the painted theme background at
+  // (1 - visibility). This reproduces the pre-redesign look, where a pack's
+  // artwork showed through a ~20% sheet.
+  //
+  // Deliberately AFTER the surface loop below: that loop clears a surface var the
+  // pack did not set, which would wipe a ground derived before it ran.
   for (const [surfaceKey, varNames] of SURFACE_VAR_MAP) {
     const value = wallpaper[surfaceKey];
     for (const varName of varNames) {
       if (value) rootStyle.setProperty(varName, String(value));
       else rootStyle.removeProperty(varName);
+    }
+  }
+  if (!wallpaper.backgroundSurface) {
+    const seed = getComputedStyle(document.documentElement).getPropertyValue('--theme-background-seed').trim();
+    const ground = withAlpha(seed, round(1 - visibility, 2));
+    if (ground) {
+      rootStyle.setProperty('--dt-background', ground);
+      rootStyle.setProperty('--ui-bg-chrome', ground);
     }
   }
 }
@@ -325,7 +379,11 @@ function syncWallpaperToAppliedTheme() {
     const record = findPackForAppliedTheme(applied);
     const wall = record?.theme?.wallpaper;
     if (wall && typeof wall === 'object') {
-      setWallpaperVars(wall);
+      const preview = visibilityPreview;
+      const previewed = preview && (applied === preview.themeName || applied.startsWith(`${preview.themeName}-`))
+        ? { ...wall, visibility: preview.value }
+        : wall;
+      setWallpaperVars(previewed);
       document.documentElement.dataset.hermesWallpaper = 'true';
     } else {
       clearWallpaperVars();
@@ -1241,7 +1299,7 @@ function ColorsEditor({ draft, update }) {
   );
 }
 
-function WallpaperEditor({ draft, update, busy, busyLabel, onPickImage }) {
+function WallpaperEditor({ draft, update, busy, busyLabel, onPickImage, onVisibilityPreview }) {
   const wall = ensureWallpaper(draft);
   const parsed = parseFilter(wall.filter);
   const front = parseFilter(wall.frontFilter);
@@ -1286,6 +1344,11 @@ function WallpaperEditor({ draft, update, busy, busyLabel, onPickImage }) {
       },
         ['cover', 'contain', 'auto', '__custom'].map((option) => h('option', { key: option, value: option }, option === '__custom' ? 'custom…' : option)),
       ),
+    ),
+    h(SectionTitle, {}, 'App overlay'),
+    h(SliderRow, { label: 'Background visibility', min: 0, max: 1, step: 0.01, value: typeof wall.visibility === 'number' ? wall.visibility : DEFAULT_WALLPAPER_VISIBILITY, onChange: (v) => { update((next) => { ensureWallpaper(next).visibility = v; }); onVisibilityPreview?.(v); }, format: (v) => `${Math.round(v * 100)}%` }),
+    h('div', { className: 'pb-2 text-[0.6875rem] leading-relaxed text-muted-foreground/80' },
+      'How much wallpaper survives the app shell\u2019s own overlay. The redesigned shell covers stage and page bodies with a 92%/96% theme sheet; this drives that sheet, so 100% shows the wallpaper as authored and 0% hides it. The conversation view stays 4 points denser, matching the app\u2019s own gap.',
     ),
     h(SectionTitle, {}, 'Background blur & light'),
     h(SliderRow, { label: 'Blur (px)', min: 0, max: 30, step: 0.5, value: parsed.blur, onChange: (v) => update((next) => { ensureWallpaper(next).filter = composeFilter({ ...parseFilter(ensureWallpaper(next).filter), blur: v }); }) }),
@@ -1442,6 +1505,17 @@ function Editor({ record, appliedName, onNotify }) {
     });
   }, []);
 
+  // Dragging the visibility lever previews live on the applied pack. The preview
+  // lives at module scope (see visibilityPreview) so the wallpaper re-sync honours
+  // it instead of reverting it; closing the editor drops it and re-syncs from the
+  // saved pack, so an abandoned edit cannot strand a preview.
+  const previewVisibility = useCallback((value) => {
+    visibilityPreview = appliedName ? { themeName: appliedName, value } : null;
+    scheduleWallpaperSync();
+  }, [appliedName]);
+
+  useEffect(() => () => { visibilityPreview = null; syncWallpaperToAppliedTheme(); }, []);
+
   const themeName = draft.name || record.theme?.name || '';
 
   const run = useCallback(async (label, fn) => {
@@ -1583,7 +1657,7 @@ function Editor({ record, appliedName, onNotify }) {
     ),
     h('div', { className: 'min-h-0 flex-1 overflow-y-auto pr-1' },
       tab === 'Colors' ? h(ColorsEditor, { draft, update }) : null,
-      tab === 'Wallpaper' ? h(WallpaperEditor, { draft, update, busy: busy === 'pick', busyLabel: 'Picking…', onPickImage: pickImage }) : null,
+      tab === 'Wallpaper' ? h(WallpaperEditor, { draft, update, busy: busy === 'pick', busyLabel: 'Picking…', onPickImage: pickImage, onVisibilityPreview: previewVisibility }) : null,
       tab === 'Type' ? h(TypographyEditor, { draft, update }) : null,
       tab === 'Terminal' ? h(TerminalEditor, { draft, update }) : null,
       tab === 'JSON' ? h(JsonEditor, { draft, onApply: (parsed) => setDraft(deepCopy(parsed)) }) : null,

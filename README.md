@@ -72,6 +72,7 @@ A pack is either
     "size": "cover",                // cover | contain | auto | custom
     "opacity": 1,
     "scale": 1.025,
+    "visibility": 0.8,              // 0..1 — wallpaper visibility through the app shell's own overlay
     "filter": "blur(3px) saturate(1.12) brightness(0.96)",  // background blur
     "frontFilter": "blur(3px) saturate(1.04)",              // blur applied to content glass
     "overlay": "linear-gradient(90deg, rgba(1,6,16,.72) 0%, …), radial-gradient(…)",
@@ -96,6 +97,29 @@ A pack is either
 
 Minimum requirement: `name`, `label`, and `colors.background|foreground|primary` — exactly the
 app's own validator. Everything else is optional and passes through untouched.
+
+### Wallpaper visibility vs. the app's own overlay (Hermes Desktop 2026.9.x+)
+
+The redesigned shell paints a theme-background sheet over every stage and page body —
+`--portal-surface-stage-veil` at 92% and its `-conversation` twin at 96% for any skin that is not
+the built-in Portal palette. That sheet is drawn *above* the wallpaper layers, so a pack authored
+against the older UI reads as almost solid colour. Theme Forge drives those two tokens from
+`wallpaper.visibility`:
+
+- `1` — the wallpaper as authored, no shell sheet
+- `0` — the wallpaper fully hidden behind the theme colour
+- absent — `0.8`, the pre-redesign look (a ~20% sheet), so older packs keep the appearance they
+  were drawn for instead of the redesign's 92/96% burial
+
+The conversation view stays 4 points denser than the rest, mirroring the app's own 92→96 gap. The
+manager exposes the same control as **Background visibility** under *App overlay* — one lever on
+purpose, since the app's two internal strengths are an implementation detail rather than a choice.
+
+If a pack sets no `backgroundSurface`, Theme Forge also hands the shell's window canvas
+(`--portal-skin-window`) to the wallpaper, because the app otherwise paints an opaque ground over
+it. A pack that does set `backgroundSurface` keeps its authored rail tint untouched. Rails and side
+panes still follow the `sidebarSurface` / `backgroundSurface` alphas; this lever governs the stage
+and page bodies only.
 
 ### Where packs are loaded from (in order)
 
